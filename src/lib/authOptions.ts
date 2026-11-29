@@ -12,6 +12,18 @@ const googleAuthConfigured = isGoogleAuthConfigured(env);
 const cognitoAuthConfigured = isCognitoAuthConfigured(env);
 
 /**
+ * Roles are looked up by email address, so a Cognito sign-in must carry an
+ * email address that is not explicitly unverified. (Users the pool itself
+ * verified have `email_verified: true`; federated identity providers may omit
+ * the claim, which is allowed.)
+ */
+export function isAcceptableCognitoProfile(profile: unknown): boolean {
+  const claims = (profile ?? {}) as { email?: unknown; email_verified?: unknown };
+  if (typeof claims.email !== 'string' || claims.email.length === 0) return false;
+  return claims.email_verified !== false && claims.email_verified !== 'false';
+}
+
+/**
  * Central NextAuth configuration — shared by the App Router API route and
  * `getServerSession` so the session shape (e.g. merged roles/privileges) is
  * identical for API routes, Server Components, and `SessionProvider` hydration.
@@ -53,7 +65,10 @@ export const authOptions: NextAuthOptions = {
     signIn: '/auth/signin',
   },
   callbacks: {
-    signIn: async ({ user, account, profile: _profile }) => {
+    signIn: async ({ user, account, profile }) => {
+      if (account?.provider === 'cognito' && !isAcceptableCognitoProfile(profile)) {
+        return false;
+      }
       if (user?.email) {
         const headersList = await headers();
         const userAgent = headersList.get('user-agent') || 'unknown';

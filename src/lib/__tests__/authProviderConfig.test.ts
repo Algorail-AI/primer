@@ -55,5 +55,14 @@ describe('authProviderConfig', () => {
         },
       ]);
     });
+
+    it('reports a half-configured Google setup alongside Cognito', () => {
+      expect(authConfigIssues({ ...cognito, GOOGLE_CLIENT_ID: 'id' })).toEqual([
+        {
+          path: 'GOOGLE_CLIENT_SECRET',
+          message: 'GOOGLE_CLIENT_SECRET is required when the other Google sign-in variable is set',
+        },
+      ]);
+    });
   });
 });

@@ -59,7 +59,7 @@ The sign-in page at `src/app/auth/signin/page.tsx` automatically renders a butto
 
 ## Amazon Cognito (built in)
 
-Cognito is already wired up as an alternative to Google. Set `COGNITO_CLIENT_ID`, `COGNITO_CLIENT_SECRET` and `COGNITO_ISSUER` (see `.env.example`) and Google becomes optional. The rules for which provider is active live in `src/lib/authProviderConfig.ts`. Because Cognito can itself federate to Google, Microsoft or a SAML identity provider, it is also a way to add institutional single sign-on without further code changes. The AWS deployment in `deploy/aws/` creates and configures a user pool automatically.
+Cognito is already wired up as an alternative to Google. Set `COGNITO_CLIENT_ID`, `COGNITO_CLIENT_SECRET` and `COGNITO_ISSUER` (see `.env.example`) and Google becomes optional. The rules for which provider is active live in `src/lib/authProviderConfig.ts`. Cognito sign-ins without an email address, or with one Cognito marks as unverified, are refused, because roles are assigned by email. Because Cognito can itself federate to Google, Microsoft or a SAML identity provider, it is also a way to add institutional single sign-on without further code changes. The AWS deployment in `deploy/aws/` creates and configures a user pool automatically.
 
 ---
 

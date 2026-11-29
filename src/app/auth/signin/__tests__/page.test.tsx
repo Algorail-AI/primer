@@ -12,8 +12,9 @@ jest.mock('next-auth/react', () => ({
   getProviders: jest.fn(),
   signIn: jest.fn(),
 }));
+let mockSearch = 'returnUrl=%2Fplay%2Fdemo';
 jest.mock('next/navigation', () => ({
-  useSearchParams: () => new URLSearchParams('returnUrl=%2Fplay%2Fdemo'),
+  useSearchParams: () => new URLSearchParams(mockSearch),
 }));
 jest.mock('@/app/components/PrimerBackground', () => ({
   __esModule: true,
@@ -35,6 +36,7 @@ const provider = (id: string, name: string) => ({
 describe('Sign-in page', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockSearch = 'returnUrl=%2Fplay%2Fdemo';
   });
 
   it('shows the Google button when Google is configured (existing behavior)', async () => {
@@ -68,11 +70,34 @@ describe('Sign-in page', () => {
     expect(screen.getByRole('button', { name: 'Sign in' })).toBeEnabled();
   });
 
+  it('returns to the callbackUrl that NextAuth itself redirects with', async () => {
+    mockSearch = 'callbackUrl=http%3A%2F%2Flocalhost%3A3000%2Fauth%2Ftest';
+    mockGetProviders.mockResolvedValue({ google: provider('google', 'Google') });
+    render(<SignIn />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in with Google' }));
+    expect(mockSignIn).toHaveBeenCalledWith('google', {
+      callbackUrl: 'http://localhost:3000/auth/test',
+    });
+  });
+
   it('explains when no sign-in option could be loaded', async () => {
     mockGetProviders.mockResolvedValue(null);
     render(<SignIn />);
 
     expect(await screen.findByText(/Sign-in isn.t available right now/)).toBeInTheDocument();
     expect(mockSignIn).not.toHaveBeenCalled();
+  });
+
+  it('lets the user retry after a failed provider lookup', async () => {
+    mockGetProviders
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValueOnce({ google: provider('google', 'Google') });
+    render(<SignIn />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in with Google' }));
+    expect(mockGetProviders).toHaveBeenCalledTimes(2);
+    expect(mockSignIn).toHaveBeenCalledWith('google', { callbackUrl: '/play/demo' });
   });
 });

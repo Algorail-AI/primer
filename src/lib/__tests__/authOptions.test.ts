@@ -74,3 +74,35 @@ describe('authOptions providers', () => {
     ).toBe('Ada');
   });
 });
+
+describe('authOptions signIn callback', () => {
+  type SignInArgs = Parameters<NonNullable<NonNullable<NextAuthOptions['callbacks']>['signIn']>>[0];
+  const signIn = (provider: string, profile: Record<string, unknown> | undefined) =>
+    loadAuthOptions({ ...google, ...cognito }).callbacks!.signIn!({
+      user: { id: 'u1' },
+      account: { provider, providerAccountId: 'u1', type: 'oauth' },
+      profile,
+    } as unknown as SignInArgs);
+
+  it('accepts a Cognito user with a verified email address', async () => {
+    await expect(signIn('cognito', { email: 'a@example.com', email_verified: true })).resolves.toBe(true);
+  });
+
+  it('accepts a federated Cognito user whose provider sends no verification claim', async () => {
+    await expect(signIn('cognito', { email: 'a@example.com' })).resolves.toBe(true);
+  });
+
+  it('rejects a Cognito user whose email address is unverified', async () => {
+    await expect(signIn('cognito', { email: 'a@example.com', email_verified: false })).resolves.toBe(false);
+    await expect(signIn('cognito', { email: 'a@example.com', email_verified: 'false' })).resolves.toBe(false);
+  });
+
+  it('rejects a Cognito user with no email address', async () => {
+    await expect(signIn('cognito', { sub: 'u1' })).resolves.toBe(false);
+    await expect(signIn('cognito', undefined)).resolves.toBe(false);
+  });
+
+  it('leaves Google sign-in unchanged', async () => {
+    await expect(signIn('google', { email: 'a@example.com', email_verified: false })).resolves.toBe(true);
+  });
+});

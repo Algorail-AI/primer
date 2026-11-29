@@ -55,19 +55,22 @@ function ProviderButtonLabel({ provider }: { provider: ClientSafeProvider }) {
 
 function SignInContent() {
   const searchParams = useSearchParams()
-  const returnUrl = searchParams.get('returnUrl')
+  // The middleware sends `returnUrl`; NextAuth's own redirects send `callbackUrl`.
+  const returnUrl = searchParams.get('returnUrl') ?? searchParams.get('callbackUrl')
   const callbackUrl = returnUrl ? decodeURIComponent(returnUrl) : "/"
   const devAuthBypassEnabled = isDevAuthBypassEnabled()
 
   // undefined = still loading, null = could not be loaded
   const [providers, setProviders] = useState<ClientSafeProvider[] | null | undefined>(undefined)
+  const [loadAttempt, setLoadAttempt] = useState(0)
 
   useEffect(() => {
     if (devAuthBypassEnabled) return
+    setProviders(undefined)
     getProviders()
       .then((result) => setProviders(result ? Object.values(result) : null))
       .catch(() => setProviders(null))
-  }, [devAuthBypassEnabled])
+  }, [devAuthBypassEnabled, loadAttempt])
 
   return (
     <SignInCard>
@@ -94,10 +97,15 @@ function SignInContent() {
             Sign in
           </Button>
         ) : providers === null || providers.length === 0 ? (
-          <p className="text-center text-muted-foreground">
-            Sign-in isn&apos;t available right now. Refresh the page, or contact
-            the site administrator if this keeps happening.
-          </p>
+          <>
+            <p className="text-center text-muted-foreground">
+              Sign-in isn&apos;t available right now. Try again, or contact the
+              site administrator if this keeps happening.
+            </p>
+            <Button onClick={() => setLoadAttempt((n) => n + 1)} size="lg">
+              Try again
+            </Button>
+          </>
         ) : (
           providers.map((provider) => (
             <Button

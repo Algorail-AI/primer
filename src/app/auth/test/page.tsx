@@ -33,11 +33,11 @@ export default function TestAuth() {
                     </Button>
                   ) : (
                     <Button
-                      onClick={() => signIn()}
+                      onClick={() => signIn("google")}
                       variant="custom"
                       size="sm"
                     >
-                      Sign In
+                      Sign In with Google
                     </Button>
                   )}
                 </div>

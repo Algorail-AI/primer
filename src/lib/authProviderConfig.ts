@@ -4,7 +4,7 @@
  * Google is the default. Amazon Cognito is used instead when any COGNITO_*
  * variable is set, in which case all three Cognito variables are required and
  * the Google variables become optional. If both are fully configured, both
- * sign-in options are offered.
+ * sign-in options are offered. A half-configured provider is always reported.
  *
  * Kept free of imports so it can be used from env validation, the NextAuth
  * configuration, and the Edge runtime alike.
@@ -42,16 +42,25 @@ export interface AuthConfigIssue {
  */
 export function authConfigIssues(env: AuthProviderEnv): AuthConfigIssue[] {
   const cognitoRequested = COGNITO_AUTH_VARS.some((key) => isSet(env[key]));
+  const googleRequested = GOOGLE_AUTH_VARS.some((key) => isSet(env[key]));
+  const missing = (keys: readonly (keyof AuthProviderEnv)[]) =>
+    keys.filter((key) => !isSet(env[key]));
 
-  if (cognitoRequested) {
-    return COGNITO_AUTH_VARS.filter((key) => !isSet(env[key])).map((key) => ({
-      path: key,
-      message: `${key} is required when using Cognito sign-in`,
-    }));
+  if (!cognitoRequested) {
+    return missing(GOOGLE_AUTH_VARS).map((key) => ({ path: key, message: `${key} is required` }));
   }
 
-  return GOOGLE_AUTH_VARS.filter((key) => !isSet(env[key])).map((key) => ({
-    path: key,
-    message: `${key} is required`,
-  }));
+  return [
+    ...missing(COGNITO_AUTH_VARS).map((key) => ({
+      path: key,
+      message: `${key} is required when using Cognito sign-in`,
+    })),
+    // Google is optional alongside Cognito, but half a Google setup is a mistake.
+    ...(googleRequested
+      ? missing(GOOGLE_AUTH_VARS).map((key) => ({
+          path: key,
+          message: `${key} is required when the other Google sign-in variable is set`,
+        }))
+      : []),
+  ];
 }
