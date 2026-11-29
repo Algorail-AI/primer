@@ -43,11 +43,12 @@ Parameters:
     Description: Required. From https://platform.openai.com/api-keys
   AdminEmail:
     Type: String
-    AllowedPattern: '^[^\s@"\\]+@[^\s@"\\]+\.[^\s@"\\]+$'
-    ConstraintDescription: Must be an email address.
+    AllowedPattern: '^[^\sA-Z@"\\]+@[^\sA-Z@"\\]+\.[^\sA-Z@"\\]+$'
+    ConstraintDescription: Must be an email address, in lowercase letters.
     Description: >-
-      Required. You become Primer's first administrator. With Cognito sign-in,
-      an invitation with a temporary password is emailed to this address.
+      Required, in lowercase. You become Primer's first administrator. With
+      Cognito sign-in, an invitation with a temporary password is emailed to
+      this address.
   AuthProvider:
     Type: String
     Default: cognito
@@ -79,10 +80,13 @@ Parameters:
   UserRoleMappings:
     Type: String
     Default: ''
+    AllowedPattern: '^$|^\{.*\}$'
+    ConstraintDescription: Must be blank or a JSON object such as {"you@example.com":["ADMIN"]}.
     Description: >-
-      Optional. JSON mapping of email addresses to roles, for example
+      Optional. JSON mapping of lowercase email addresses to roles, for example
       {"you@example.com":["ADMIN"],"them@example.com":["PLAYER"]}. If blank,
-      the email address above is made an administrator.
+      the email address above is made an administrator. If filled in, it
+      replaces that default, so include yourself.
   DomainName:
     Type: String
     Default: ''
@@ -260,11 +264,14 @@ Resources:
                   ecr.describe_images(repositoryName=props["RepositoryName"],
                                       imageIds=[{"imageTag": tag}])
                   respond(event, "SUCCESS", "Image already built", image_uri,
-                          {"ImageUri": image_uri})
+                          {"Tag": tag})
                   return
               except ecr.exceptions.ImageNotFoundException:
                   pass
 
+              # Only the tag is returned. The template joins it to this stack's
+              # own repository, so a forged response can't point the app at an
+              # image from anywhere else.
               def body(status, reason):
                   return json.dumps({
                       "Status": status,
@@ -273,7 +280,7 @@ Resources:
                       "StackId": event["StackId"],
                       "RequestId": event["RequestId"],
                       "LogicalResourceId": event["LogicalResourceId"],
-                      "Data": {"ImageUri": image_uri},
+                      "Data": {"Tag": tag},
                   })
 
               env = {
@@ -496,6 +503,17 @@ Resources:
       ThroughputMode: elastic
       BackupPolicy: { Status: ENABLED }
       FileSystemTags: [{ Key: Name, Value: !Sub '${AWS::StackName}-storage' }]
+      # Only IAM-authorized clients over TLS may mount it (the app task's role
+      # is limited to the access point below). Without a policy, EFS accepts
+      # any NFS client that can reach a mount target.
+      FileSystemPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
+            Condition:
+              Bool: { aws:SecureTransport: 'true' }
 
   MountTarget1:
     Type: AWS::EFS::MountTarget
@@ -548,6 +566,8 @@ Resources:
     Type: AWS::ECR::Repository
     Properties:
       EmptyOnDelete: true
+      # A tag always means the same image, so rollbacks restore exactly what ran.
+      ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration: { ScanOnPush: true }
       LifecyclePolicy:
         LifecyclePolicyText: |
@@ -623,7 +643,7 @@ Resources:
                 - touch /tmp/build-ok
               finally:
                 # Report the result to CloudFormation, which is waiting on it.
-                - if [ -f /tmp/build-ok ]; then BODY="$CFN_SUCCESS_BODY"; else BODY="$CFN_FAILED_BODY"; fi; curl -sS --fail -X PUT -H 'Content-Type:' --data-binary "$BODY" "$CFN_RESPONSE_URL"
+                - if [ -f /tmp/build-ok ]; then BODY="$CFN_SUCCESS_BODY"; else BODY="$CFN_FAILED_BODY"; fi; curl -sS --fail --retry 5 --retry-all-errors -X PUT -H 'Content-Type:' --data-binary "$BODY" "$CFN_RESPONSE_URL"
 
   # The app's public URL is compiled into the image, so the image is built
   # after CloudFront has assigned the address.
@@ -687,8 +707,10 @@ Resources:
         - Type: forward
           TargetGroupArn: !Ref TargetGroup
 
+  # CloudFront requires the VPC to have an internet gateway attached.
   VpcOrigin:
     Type: AWS::CloudFront::VpcOrigin
+    DependsOn: InternetGatewayAttachment
     Properties:
       VpcOriginEndpointConfig:
         Name: !Sub '${AWS::StackName}-alb'
@@ -753,7 +775,10 @@ Resources:
       UserPoolName: !Ref AWS::StackName
       UserPoolTier: ESSENTIALS
       UsernameAttributes: [email]
+      UsernameConfiguration: { CaseSensitive: false }
       AutoVerifiedAttributes: [email]
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate: [email]
       AccountRecoverySetting:
         RecoveryMechanisms: [{ Name: verified_email, Priority: 1 }]
       AdminCreateUserConfig:
@@ -943,7 +968,7 @@ Resources:
               IAM: ENABLED
       ContainerDefinitions:
         - Name: app
-          Image: !GetAtt Image.ImageUri
+          Image: !Sub '${ImageRepository.RepositoryUri}:${Image.Tag}'
           Essential: true
           PortMappings: [{ ContainerPort: 3000, Protocol: tcp }]
           MountPoints: [{ SourceVolume: data, ContainerPath: /data }]
@@ -1000,7 +1025,15 @@ Resources:
 
   Service:
     Type: AWS::ECS::Service
-    DependsOn: [Listener, MountTarget1, MountTarget2]
+    # The task pulls its image over the public route, so it starts after the
+    # route exists (and, on stack deletion, stops before the route is removed).
+    DependsOn:
+      - Listener
+      - MountTarget1
+      - MountTarget2
+      - PublicDefaultRoute
+      - PublicSubnet1Routes
+      - PublicSubnet2Routes
     Properties:
       Cluster: !Ref Cluster
       TaskDefinition: !Ref TaskDefinition
@@ -1070,4 +1103,4 @@ Outputs:
     Description: EFS file system holding Primer's data (kept if the stack is deleted).
     Value: !Ref FileSystem
   ImageUri:
-    Value: !GetAtt Image.ImageUri
+    Value: !Sub '${ImageRepository.RepositoryUri}:${Image.Tag}'

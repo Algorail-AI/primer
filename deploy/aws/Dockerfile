@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-#
 # Container image for running Primer on AWS. See deploy/aws/README.md.
 #
 # Build from the repository root (the build context must be the repo root):

@@ -27,14 +27,14 @@ dollars at light use.
 
 - An **OpenAI API key** (see [Prerequisites](../../README.md#prerequisites)
   in the main README).
-- **Your email address.** You become the first administrator.
+- **Your email address**, in lowercase. You become the first administrator.
 - Optionally, an **Anthropic API key**.
 - Only if you choose Google sign-in instead of the default Cognito: a
   **Google OAuth client ID and secret**. Leave the redirect URIs empty for
   now; the stack tells you exactly what to add.
-- An AWS account where you can create IAM roles, and a
-  [region that supports CloudFront VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html#vpc-origins-supported-regions)
-  (most commercial regions do).
+- An AWS account where you can create IAM roles, and a region that has
+  [CloudFront VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html#vpc-origins-supported-regions),
+  CodeBuild and Cognito. Most commercial regions have all three.
 
 ## Deploy
 
@@ -55,12 +55,13 @@ first image build.
 ### From the command line
 
 ```bash
+read -rsp 'OpenAI API key: ' OPENAI_API_KEY; echo   # keeps the key out of shell history
 aws cloudformation deploy \
   --stack-name primer \
   --template-file deploy/aws/primer.yaml \
   --capabilities CAPABILITY_IAM \
   --parameter-overrides \
-    OpenAIApiKey=sk-proj-... \
+    OpenAIApiKey="$OPENAI_API_KEY" \
     AdminEmail=you@example.com
 ```
 
@@ -80,10 +81,19 @@ anything. The stack sets the app's URL for you.
 You are an administrator. Everyone else needs an invitation:
 
 - **Invite someone:** open the `ManageUsersUrl` output, click **Create user**,
-  choose **Send an email invitation**, and enter their email address.
+  choose **Send an email invitation**, enter their email address, and tick
+  **Mark email address as verified**. Primer refuses sign-ins from addresses
+  Cognito marks as unverified.
 - **Give them a role:** new users start with no roles. Assign roles on Primer's
-  **Admin → Users** page, or list them in the **User role mappings** parameter.
-- **Remove someone:** disable or delete them on the same Cognito page.
+  **Admin → Users** page, or list them in the **User role mappings** parameter
+  (which replaces the default mapping, so include yourself).
+- **Remove someone:** disable or delete them on the same Cognito page. That
+  stops new sign-ins. A Primer session they already have lasts up to 30 days,
+  so also remove their roles on **Admin → Users**, which takes effect at once.
+
+On a shared computer, signing out of Primer does not sign you out of Cognito's
+sign-in page, which remembers you for up to an hour. Close the browser when
+you're done.
 
 Cognito's built-in email sender is limited to about 50 emails a day, which is
 plenty for invitations at classroom scale. For more, connect Cognito to Amazon
@@ -91,7 +101,9 @@ SES (see the [Cognito email settings guide](https://docs.aws.amazon.com/cognito/
 
 Cognito can also sign people in through Google, Microsoft, or your
 organization's single sign-on. Add an identity provider to the user pool in
-the Cognito console. Primer needs no changes for this.
+the Cognito console, map its email attribute, and turn it on for the `primer`
+app client (**App clients → primer → Login pages**). Primer needs no changes
+for this.
 
 ### With Google sign-in
 
@@ -173,8 +185,11 @@ is attached.
 ## Deleting
 
 Delete the stack in CloudFormation. Everything is removed **except the EFS file
-system**, which is kept on purpose so you don't lose data by accident. Its ID
-is in the `FileSystemId` output. Delete it in the EFS console when you no
-longer need it. Its daily backups are kept in the AWS Backup vault named
-`aws/efs/automatic-backup-vault` until they expire, or until you delete them
-there.
+system**, which is kept on purpose so you don't lose data by accident. Note its
+ID from the `FileSystemId` output first. A new stack does not reuse it; it
+starts with empty storage. Delete the old file system in the EFS console when
+you no longer need it, because it keeps costing money until you do.
+
+Its daily backups stay in the AWS Backup vault named
+`aws/efs/automatic-backup-vault` and expire after 35 days. That vault's policy
+blocks deleting them sooner unless you edit the policy first.
