@@ -1,0 +1,18 @@
+# Docker reads this file (instead of a root .dockerignore) when building with
+# -f deploy/aws/Dockerfile, so the repository root stays untouched.
+.git
+**/node_modules
+.next
+.env
+.env.*
+*.log
+storage
+docs
+test
+audit
+coverage
+__mocks__
+.husky
+.vscode
+.github
+deploy

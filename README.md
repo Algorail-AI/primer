@@ -12,6 +12,9 @@ Each experience is defined by a configuration file that specifies the AI agents 
 |----------|---------|-------------------|
 | Heroku | Ephemeral (data lost on restart) | Set `NEXTAUTH_URL` + Google OAuth config |
 | Render | Persistent disk available | Set `NEXTAUTH_URL` + Google OAuth config |
+| AWS (community-supported) | Persistent (EFS, backed up daily) | Google OAuth config only — see [deploy/aws](deploy/aws/README.md) |
+
+To run Primer in your own AWS account on managed services (ECS Fargate, CloudFront, EFS) instead, follow the [AWS deployment guide](deploy/aws/README.md). It uses a single CloudFormation template and needs the same credentials listed below.
 
 ### Prerequisites
 

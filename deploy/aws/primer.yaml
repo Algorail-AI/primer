@@ -1,0 +1,864 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Primer on AWS managed services: one ECS Fargate task behind a private
+  Application Load Balancer, served over HTTPS by CloudFront, with persistent
+  storage on EFS. The container image is built inside your account by CodeBuild
+  from the public source repository. See deploy/aws/README.md.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Required credentials }
+        Parameters: [OpenAIApiKey, GoogleClientId, GoogleClientSecret]
+      - Label: { default: Optional settings }
+        Parameters: [AnthropicApiKey, UserRoleMappings]
+      - Label: { default: Optional custom domain (leave blank to use the CloudFront address) }
+        Parameters: [DomainName, CertificateArn]
+      - Label: { default: Source code and sizing }
+        Parameters: [SourceRepository, SourceVersion, RebuildCounter, TaskSize]
+    ParameterLabels:
+      OpenAIApiKey: { default: OpenAI API key }
+      GoogleClientId: { default: Google OAuth client ID }
+      GoogleClientSecret: { default: Google OAuth client secret }
+      AnthropicApiKey: { default: Anthropic API key }
+      UserRoleMappings: { default: User role mappings (JSON) }
+      DomainName: { default: Custom domain name }
+      CertificateArn: { default: ACM certificate ARN (us-east-1) }
+      SourceRepository: { default: Git repository URL }
+      SourceVersion: { default: 'Git branch, tag, or commit' }
+      RebuildCounter: { default: Rebuild counter }
+      TaskSize: { default: Task size }
+
+Parameters:
+  OpenAIApiKey:
+    Type: String
+    NoEcho: true
+    MinLength: 1
+    AllowedPattern: '^[^"\\]+$'
+    ConstraintDescription: Required. Must not contain double quotes or backslashes.
+    Description: Required. From https://platform.openai.com/api-keys
+  GoogleClientId:
+    Type: String
+    MinLength: 1
+    AllowedPattern: '^[^"\\]+$'
+    ConstraintDescription: Required. Must not contain double quotes or backslashes.
+    Description: Required. OAuth client ID from https://console.cloud.google.com/apis/credentials
+  GoogleClientSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 1
+    AllowedPattern: '^[^"\\]+$'
+    ConstraintDescription: Required. Must not contain double quotes or backslashes.
+    Description: Required. OAuth client secret for the client ID above.
+  AnthropicApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: Must not contain double quotes or backslashes.
+    Description: Optional. Needed only for experiences that use Claude models.
+  UserRoleMappings:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional. JSON mapping of email addresses to roles, for example
+      {"you@example.com":["ADMIN"]}
+  DomainName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+    ConstraintDescription: Must be a lowercase host name such as primer.example.com, or blank.
+    Description: >-
+      Optional. A host name such as primer.example.com. Requires the certificate
+      below. After the stack is created, point a DNS CNAME at the CloudFront
+      address shown in the stack outputs.
+  CertificateArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:aws[a-z-]*:acm:us-east-1:[0-9]{12}:certificate/[0-9a-f-]+$'
+    ConstraintDescription: Must be an ACM certificate ARN in us-east-1, or blank.
+    Description: >-
+      Required only with a custom domain. A validated ACM certificate for that
+      name. CloudFront only accepts certificates from us-east-1.
+  SourceRepository:
+    Type: String
+    Default: https://github.com/wharton-generative-ai-labs/primer.git
+    AllowedPattern: '^https://.+$'
+    Description: Public Git repository to build the app from.
+  SourceVersion:
+    Type: String
+    Default: main
+    MinLength: 1
+    Description: Branch, tag, or commit to build.
+  RebuildCounter:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: >-
+      Change this number (for example 1 to 2) and update the stack to rebuild
+      the image from the latest code at the branch above.
+  TaskSize:
+    Type: String
+    Default: medium
+    AllowedValues: [small, medium, large]
+    Description: 'small = 0.5 vCPU / 1 GB, medium = 1 vCPU / 2 GB, large = 2 vCPU / 4 GB'
+
+Rules:
+  CustomDomainNeedsCertificate:
+    RuleCondition: !Not [!Equals [!Ref DomainName, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CertificateArn, '']]
+        AssertDescription: A custom domain needs an ACM certificate ARN from us-east-1.
+
+Mappings:
+  TaskSizes:
+    small: { Cpu: '512', Memory: '1024' }
+    medium: { Cpu: '1024', Memory: '2048' }
+    large: { Cpu: '2048', Memory: '4096' }
+
+Conditions:
+  HasCustomDomain: !Not [!Equals [!Ref DomainName, '']]
+  HasAnthropicKey: !Not [!Equals [!Ref AnthropicApiKey, '']]
+  HasRoleMappings: !Not [!Equals [!Ref UserRoleMappings, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Helper function: looks up values CloudFormation can't resolve on its own,
+  # and starts the image build.
+  # ---------------------------------------------------------------------------
+  HelperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: helper
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeManagedPrefixLists
+                  - ec2:DescribeAvailabilityZones
+                Resource: '*'
+              - Effect: Allow
+                Action: codebuild:StartBuild
+                Resource: !GetAtt ImageBuildProject.Arn
+              - Effect: Allow
+                Action: ecr:DescribeImages
+                Resource: !GetAtt ImageRepository.Arn
+
+  HelperLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  HelperFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: !Sub Deployment helper for the ${AWS::StackName} Primer stack
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt HelperRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref HelperLogGroup
+      Code:
+        ZipFile: |
+          import hashlib
+          import json
+          import urllib.request
+
+          import boto3
+
+          # Availability Zones where CloudFront VPC origins are not supported.
+          UNSUPPORTED_AZ_IDS = {"use1-az3", "usw1-az2", "apne1-az3", "cac1-az3"}
+
+
+          def respond(event, status, reason="", physical_id=None, data=None):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or "See this function's CloudWatch Logs",
+                  "PhysicalResourceId": physical_id
+                  or event.get("PhysicalResourceId")
+                  or event["LogicalResourceId"],
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data or {},
+              }).encode()
+              request = urllib.request.Request(
+                  event["ResponseURL"], data=body, method="PUT",
+                  headers={"Content-Type": ""})
+              urllib.request.urlopen(request, timeout=30)
+
+
+          def lookup(event):
+              ec2 = boto3.client("ec2")
+              prefix_list = ec2.describe_managed_prefix_lists(Filters=[{
+                  "Name": "prefix-list-name",
+                  "Values": ["com.amazonaws.global.cloudfront.origin-facing"],
+              }])["PrefixLists"][0]["PrefixListId"]
+              zones = ec2.describe_availability_zones(Filters=[
+                  {"Name": "state", "Values": ["available"]},
+                  {"Name": "zone-type", "Values": ["availability-zone"]},
+              ])["AvailabilityZones"]
+              names = [z["ZoneName"] for z in sorted(zones, key=lambda z: z["ZoneId"])
+                       if z["ZoneId"] not in UNSUPPORTED_AZ_IDS]
+              if len(names) < 2:
+                  raise RuntimeError("Need two Availability Zones that support CloudFront VPC origins")
+              respond(event, "SUCCESS", physical_id=prefix_list, data={
+                  "PrefixListId": prefix_list, "Az1": names[0], "Az2": names[1]})
+
+
+          def build(event, props):
+              # The image tag is derived from the build inputs, so an unchanged
+              # input set (including a rollback) reuses the existing image.
+              key = "|".join(props[k] for k in (
+                  "SourceRepository", "SourceVersion", "PublicUrl", "RebuildCounter"))
+              tag = "build-" + hashlib.sha256(key.encode()).hexdigest()[:16]
+              image_uri = props["RepositoryUri"] + ":" + tag
+              ecr = boto3.client("ecr")
+              try:
+                  ecr.describe_images(repositoryName=props["RepositoryName"],
+                                      imageIds=[{"imageTag": tag}])
+                  respond(event, "SUCCESS", "Image already built", image_uri,
+                          {"ImageUri": image_uri})
+                  return
+              except ecr.exceptions.ImageNotFoundException:
+                  pass
+
+              def body(status, reason):
+                  return json.dumps({
+                      "Status": status,
+                      "Reason": reason,
+                      "PhysicalResourceId": image_uri,
+                      "StackId": event["StackId"],
+                      "RequestId": event["RequestId"],
+                      "LogicalResourceId": event["LogicalResourceId"],
+                      "Data": {"ImageUri": image_uri},
+                  })
+
+              env = {
+                  "SOURCE_REPOSITORY": props["SourceRepository"],
+                  "SOURCE_VERSION": props["SourceVersion"],
+                  "PUBLIC_URL": props["PublicUrl"],
+                  "IMAGE_REPO_URI": props["RepositoryUri"],
+                  "IMAGE_URI": image_uri,
+                  "CFN_RESPONSE_URL": event["ResponseURL"],
+                  "CFN_SUCCESS_BODY": body("SUCCESS", "Image built"),
+                  "CFN_FAILED_BODY": body(
+                      "FAILED",
+                      "Image build failed. See the build log in CodeBuild project "
+                      + props["Project"]),
+              }
+              # CodeBuild sends the result back to CloudFormation when it finishes.
+              boto3.client("codebuild").start_build(
+                  projectName=props["Project"],
+                  environmentVariablesOverride=[
+                      {"name": k, "value": v, "type": "PLAINTEXT"} for k, v in env.items()])
+
+
+          def handler(event, context):
+              print(json.dumps({k: v for k, v in event.items() if k != "ResponseURL"}))
+              try:
+                  if event["RequestType"] == "Delete":
+                      respond(event, "SUCCESS")
+                  elif event["ResourceProperties"]["Action"] == "Lookup":
+                      lookup(event)
+                  else:
+                      build(event, event["ResourceProperties"])
+              except Exception as exc:
+                  print(f"Error: {exc!r}")
+                  respond(event, "FAILED", str(exc)[:500])
+
+  Lookup:
+    Type: Custom::Lookup
+    Properties:
+      ServiceToken: !GetAtt HelperFunction.Arn
+      ServiceTimeout: 300
+      Action: Lookup
+
+  # ---------------------------------------------------------------------------
+  # Network: one VPC, two public subnets for the app task (it needs outbound
+  # internet access to reach OpenAI and Google), and two private subnets for
+  # the load balancer and file system. Nothing in the private subnets is
+  # reachable from the internet; CloudFront reaches the load balancer through
+  # a VPC origin.
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !GetAtt Lookup.Az1
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-public-1' }]
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !GetAtt Lookup.Az2
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-public-2' }]
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.10.0/24
+      AvailabilityZone: !GetAtt Lookup.Az1
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-private-1' }]
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !GetAtt Lookup.Az2
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-private-2' }]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-public' }]
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # Private subnets get a route table with only the built-in local route.
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub '${AWS::StackName}-private' }]
+
+  PrivateSubnet1Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------------------------------------------------------------------------
+  # Firewall rules: CloudFront -> load balancer -> app task -> file system.
+  # ---------------------------------------------------------------------------
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Primer load balancer - HTTP from CloudFront only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !GetAtt Lookup.PrefixListId
+          Description: CloudFront origin-facing servers
+
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Primer app task - port 3000 from the load balancer only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+          Description: Primer load balancer
+
+  FileSystemSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Primer file system - NFS from the app task only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+          Description: Primer app task
+
+  # ---------------------------------------------------------------------------
+  # Persistent storage: EFS mounted at /data in the container. Kept (not
+  # deleted) if the stack is deleted, and backed up daily by AWS Backup.
+  # ---------------------------------------------------------------------------
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: elastic
+      BackupPolicy: { Status: ENABLED }
+      FileSystemTags: [{ Key: Name, Value: !Sub '${AWS::StackName}-storage' }]
+
+  MountTarget1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Ref PrivateSubnet1
+      SecurityGroups: [!Ref FileSystemSecurityGroup]
+
+  MountTarget2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Ref PrivateSubnet2
+      SecurityGroups: [!Ref FileSystemSecurityGroup]
+
+  # Uid/gid 1000 is the "node" user the container runs as.
+  AccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref FileSystem
+      PosixUser: { Uid: '1000', Gid: '1000' }
+      RootDirectory:
+        Path: /primer
+        CreationInfo: { OwnerUid: '1000', OwnerGid: '1000', Permissions: '0755' }
+
+  # ---------------------------------------------------------------------------
+  # Secrets, passed to the app as environment variables at start-up.
+  # ---------------------------------------------------------------------------
+  AppSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub API keys for the ${AWS::StackName} Primer stack
+      SecretString: !Sub >-
+        {"OPENAI_API_KEY":"${OpenAIApiKey}","GOOGLE_CLIENT_ID":"${GoogleClientId}","GOOGLE_CLIENT_SECRET":"${GoogleClientSecret}","ANTHROPIC_API_KEY":"${AnthropicApiKey}"}
+
+  # Generated once and never changed by stack updates, so users stay signed in.
+  NextAuthSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub Session signing key for the ${AWS::StackName} Primer stack
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  # ---------------------------------------------------------------------------
+  # Image build: CodeBuild clones the source, builds deploy/aws/Dockerfile, and
+  # pushes the image to this account's ECR repository.
+  # ---------------------------------------------------------------------------
+  ImageRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      EmptyOnDelete: true
+      ImageScanningConfiguration: { ScanOnPush: true }
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"Keep the 10 most recent images",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+          "action":{"type":"expire"}}]}
+
+  ImageBuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  ImageBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ImageBuildLogGroup.Arn
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !GetAtt ImageRepository.Arn
+
+  ImageBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Description: !Sub Builds the Primer container image for ${AWS::StackName}
+      ServiceRole: !GetAtt ImageBuildRole.Arn
+      TimeoutInMinutes: 30
+      Artifacts: { Type: NO_ARTIFACTS }
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true # required to run Docker inside the build
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref ImageBuildLogGroup
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - git clone --quiet "$SOURCE_REPOSITORY" /tmp/src
+                - git -C /tmp/src checkout --quiet "$SOURCE_VERSION"
+                - git -C /tmp/src log -1 --format='Building commit %H (%s)'
+                - aws ecr get-login-password | docker login --username AWS --password-stdin "${IMAGE_REPO_URI%%/*}"
+                - docker build -f /tmp/src/deploy/aws/Dockerfile --build-arg NEXT_PUBLIC_SOCKET_SERVER_URL="$PUBLIC_URL" -t "$IMAGE_URI" /tmp/src
+                - docker push "$IMAGE_URI"
+                - touch /tmp/build-ok
+              finally:
+                # Report the result to CloudFormation, which is waiting on it.
+                - if [ -f /tmp/build-ok ]; then BODY="$CFN_SUCCESS_BODY"; else BODY="$CFN_FAILED_BODY"; fi; curl -sS --fail -X PUT -H 'Content-Type:' --data-binary "$BODY" "$CFN_RESPONSE_URL"
+
+  # The app's public URL is compiled into the image, so the image is built
+  # after CloudFront has assigned the address.
+  Image:
+    Type: Custom::ImageBuild
+    Properties:
+      ServiceToken: !GetAtt HelperFunction.Arn
+      ServiceTimeout: 2400
+      Action: Build
+      Project: !Ref ImageBuildProject
+      RepositoryName: !Ref ImageRepository
+      RepositoryUri: !GetAtt ImageRepository.RepositoryUri
+      SourceRepository: !Ref SourceRepository
+      SourceVersion: !Ref SourceVersion
+      RebuildCounter: !Ref RebuildCounter
+      PublicUrl: !If
+        - HasCustomDomain
+        - !Sub https://${DomainName}
+        - !Sub https://${Distribution.DomainName}
+
+  # ---------------------------------------------------------------------------
+  # Load balancer (private) and CloudFront (public HTTPS entry point).
+  # ---------------------------------------------------------------------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internal
+      Subnets: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+      SecurityGroups: [!Ref LoadBalancerSecurityGroup]
+      LoadBalancerAttributes:
+        # Longer than the app's 60-second WebSocket ping interval.
+        - Key: idle_timeout.timeout_seconds
+          Value: '300'
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3000
+      # /api/health requires sign-in, so check a public NextAuth endpoint instead.
+      HealthCheckPath: /api/auth/providers
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  VpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: !Sub '${AWS::StackName}-alb'
+        Arn: !Ref LoadBalancer
+        HTTPPort: 80
+        OriginProtocolPolicy: http-only
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub Primer (${AWS::StackName})
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Aliases: !If [HasCustomDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref CertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: app
+            DomainName: !GetAtt LoadBalancer.DNSName
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt VpcOrigin.Id
+              # Long enough for Socket.IO long-polling, which holds requests
+              # open for up to the app's 60-second ping interval.
+              OriginReadTimeout: 120
+              OriginKeepaliveTimeout: 60
+        # Everything goes to the app uncached, with all headers, cookies and
+        # query strings (needed for sign-in and WebSockets).
+        DefaultCacheBehavior:
+          TargetOriginId: app
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3 # Managed-AllViewer
+        # Next.js build output has content hashes in its file names, so it is
+        # safe to cache at the edge.
+        CacheBehaviors:
+          - PathPattern: /_next/static/*
+            TargetOriginId: app
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+
+  # ---------------------------------------------------------------------------
+  # The app: one Fargate task. It must stay at one copy, because live session
+  # state is held in the server's memory.
+  # ---------------------------------------------------------------------------
+  Cluster:
+    Type: AWS::ECS::Cluster
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-secrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref AppSecret, !Ref NextAuthSecret]
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
+                Resource: !GetAtt FileSystem.Arn
+                Condition:
+                  StringEquals:
+                    elasticfilesystem:AccessPointArn: !GetAtt AccessPoint.Arn
+              # Allows `aws ecs execute-command` to open a shell in the container.
+              - Effect: Allow
+                Action:
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref AWS::StackName
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !FindInMap [TaskSizes, !Ref TaskSize, Cpu]
+      Memory: !FindInMap [TaskSizes, !Ref TaskSize, Memory]
+      RuntimePlatform: { OperatingSystemFamily: LINUX, CpuArchitecture: X86_64 }
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      Volumes:
+        - Name: data
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref FileSystem
+            TransitEncryption: ENABLED
+            AuthorizationConfig:
+              AccessPointId: !Ref AccessPoint
+              IAM: ENABLED
+      ContainerDefinitions:
+        - Name: app
+          Image: !GetAtt Image.ImageUri
+          Essential: true
+          PortMappings: [{ ContainerPort: 3000, Protocol: tcp }]
+          MountPoints: [{ SourceVolume: data, ContainerPath: /data }]
+          LinuxParameters: { InitProcessEnabled: true }
+          Environment:
+            - { Name: NODE_ENV, Value: production }
+            - { Name: PORT, Value: '3000' }
+            - { Name: STORAGE_ROOT_PATH, Value: /data }
+            - Name: NEXTAUTH_URL
+              Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+            - Name: NEXT_PUBLIC_SOCKET_SERVER_URL
+              Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+            - Name: ALLOWED_ORIGINS
+              Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+            - !If
+              - HasRoleMappings
+              - { Name: USER_ROLE_MAPPINGS, Value: !Ref UserRoleMappings }
+              - !Ref AWS::NoValue
+          Secrets:
+            - { Name: OPENAI_API_KEY, ValueFrom: !Sub '${AppSecret}:OPENAI_API_KEY::' }
+            - { Name: GOOGLE_CLIENT_ID, ValueFrom: !Sub '${AppSecret}:GOOGLE_CLIENT_ID::' }
+            - { Name: GOOGLE_CLIENT_SECRET, ValueFrom: !Sub '${AppSecret}:GOOGLE_CLIENT_SECRET::' }
+            - { Name: NEXTAUTH_SECRET, ValueFrom: !Ref NextAuthSecret }
+            - !If
+              - HasAnthropicKey
+              - { Name: ANTHROPIC_API_KEY, ValueFrom: !Sub '${AppSecret}:ANTHROPIC_API_KEY::' }
+              - !Ref AWS::NoValue
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref AppLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: app
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, MountTarget1, MountTarget2]
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 1
+      # Stop the old task before starting the new one, so two copies never
+      # write to the same storage at once. Expect a minute or two of downtime
+      # per deploy (Render behaves the same way with a persistent disk).
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      HealthCheckGracePeriodSeconds: 300
+      EnableExecuteCommand: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+          SecurityGroups: [!Ref AppSecurityGroup]
+      LoadBalancers:
+        - ContainerName: app
+          ContainerPort: 3000
+          TargetGroupArn: !Ref TargetGroup
+
+Outputs:
+  AppUrl:
+    Description: Open this to use Primer.
+    Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+  GoogleAuthorizedJavaScriptOrigin:
+    Description: Add this under "Authorized JavaScript origins" in your Google OAuth client.
+    Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+  GoogleAuthorizedRedirectUri:
+    Description: Add this under "Authorized redirect URIs" in your Google OAuth client.
+    Value: !If
+      - HasCustomDomain
+      - !Sub 'https://${DomainName}/api/auth/callback/google'
+      - !Sub 'https://${Distribution.DomainName}/api/auth/callback/google'
+  CloudFrontDomainName:
+    Description: With a custom domain, point a DNS CNAME record at this name.
+    Value: !GetAtt Distribution.DomainName
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  AppLogGroupName:
+    Description: CloudWatch Logs group with the app's output.
+    Value: !Ref AppLogGroup
+  ImageBuildProjectName:
+    Description: CodeBuild project that builds the container image.
+    Value: !Ref ImageBuildProject
+  FileSystemId:
+    Description: EFS file system holding Primer's data (kept if the stack is deleted).
+    Value: !Ref FileSystem
+  ImageUri:
+    Value: !GetAtt Image.ImageUri
