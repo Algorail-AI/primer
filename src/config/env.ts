@@ -1,3 +1,5 @@
+import { authConfigIssues } from '../lib/authProviderConfig';
+
 // Detect Edge Runtime (Next.js middleware runs in Edge Runtime)
 // Edge Runtime has limited Node.js API support
 const isEdgeRuntime = typeof process !== 'undefined' && process.env.NEXT_RUNTIME === 'edge';
@@ -25,6 +27,9 @@ async function initializeEnv() {
       OPENAI_API_KEY: process.env.OPENAI_API_KEY,
       GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
       GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
+      COGNITO_CLIENT_ID: process.env.COGNITO_CLIENT_ID,
+      COGNITO_CLIENT_SECRET: process.env.COGNITO_CLIENT_SECRET,
+      COGNITO_ISSUER: process.env.COGNITO_ISSUER,
       NEXTAUTH_SECRET: process.env.NEXTAUTH_SECRET,
       NEXTAUTH_URL: process.env.NEXTAUTH_URL,
       ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
@@ -69,6 +74,9 @@ async function initializeEnv() {
       OPENAI_API_KEY: z.string().optional(),
       GOOGLE_CLIENT_ID: z.string().optional(),
       GOOGLE_CLIENT_SECRET: z.string().optional(),
+      COGNITO_CLIENT_ID: z.string().optional(),
+      COGNITO_CLIENT_SECRET: z.string().optional(),
+      COGNITO_ISSUER: z.union([z.string().url(), z.literal('')]).optional(),
       NEXTAUTH_SECRET: z.string().optional(),
       
       // Optional environment variables with defaults
@@ -106,20 +114,15 @@ async function initializeEnv() {
         });
       }
 
-      if (!devAuthBypassEnabled && (!data.GOOGLE_CLIENT_ID || data.GOOGLE_CLIENT_ID.length === 0)) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['GOOGLE_CLIENT_ID'],
-          message: 'GOOGLE_CLIENT_ID is required',
-        });
-      }
-
-      if (!devAuthBypassEnabled && (!data.GOOGLE_CLIENT_SECRET || data.GOOGLE_CLIENT_SECRET.length === 0)) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['GOOGLE_CLIENT_SECRET'],
-          message: 'GOOGLE_CLIENT_SECRET is required',
-        });
+      // Google sign-in settings are required unless Cognito is configured instead.
+      if (!devAuthBypassEnabled) {
+        for (const issue of authConfigIssues(data)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [issue.path],
+            message: issue.message,
+          });
+        }
       }
 
       if (!devAuthBypassEnabled && (!data.NEXTAUTH_SECRET || data.NEXTAUTH_SECRET.length < 32)) {
@@ -173,6 +176,8 @@ async function initializeEnv() {
           console.error('  - OPENAI_API_KEY');
           console.error('  - GOOGLE_CLIENT_ID');
           console.error('  - GOOGLE_CLIENT_SECRET');
+          console.error('    (or, for Amazon Cognito sign-in instead of Google:');
+          console.error('     COGNITO_CLIENT_ID, COGNITO_CLIENT_SECRET, COGNITO_ISSUER)');
           console.error('  - NEXTAUTH_SECRET (must be at least 32 characters)\n');
           
           // Avoid terminating Next.js build workers; enforce strict validation at runtime.

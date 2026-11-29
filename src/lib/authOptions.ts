@@ -1,27 +1,54 @@
 import { headers } from 'next/headers';
 import type { NextAuthOptions } from 'next-auth';
+import CognitoProvider, { type CognitoProfile } from 'next-auth/providers/cognito';
 import GoogleProvider from 'next-auth/providers/google';
 import { Permission, Role } from '@/config/auth';
 import { getMergedUserPrivileges, getMergedUserRolesForUser } from '@/config/user-storage';
 import { auditAuthSuccess, auditLog } from '@/lib/audit-logger';
 import { env } from '@/config/env';
+import { isCognitoAuthConfigured, isGoogleAuthConfigured } from '@/lib/authProviderConfig';
 
-const googleAuthConfigured = !!env.GOOGLE_CLIENT_ID && !!env.GOOGLE_CLIENT_SECRET;
+const googleAuthConfigured = isGoogleAuthConfigured(env);
+const cognitoAuthConfigured = isCognitoAuthConfigured(env);
 
 /**
  * Central NextAuth configuration — shared by the App Router API route and
  * `getServerSession` so the session shape (e.g. merged roles/privileges) is
  * identical for API routes, Server Components, and `SessionProvider` hydration.
+ *
+ * Google is the default sign-in provider. Amazon Cognito is offered when the
+ * COGNITO_* variables are set (see `authProviderConfig.ts`).
  */
 export const authOptions: NextAuthOptions = {
-  providers: googleAuthConfigured
-    ? [
-        GoogleProvider({
-          clientId: env.GOOGLE_CLIENT_ID!,
-          clientSecret: env.GOOGLE_CLIENT_SECRET!,
-        }),
-      ]
-    : [],
+  providers: [
+    ...(cognitoAuthConfigured
+      ? [
+          CognitoProvider({
+            clientId: env.COGNITO_CLIENT_ID!,
+            clientSecret: env.COGNITO_CLIENT_SECRET!,
+            issuer: env.COGNITO_ISSUER!,
+            // Cognito users often have no display name (e.g. users invited by
+            // an administrator), so fall back to their email address.
+            profile(profile: CognitoProfile) {
+              return {
+                id: profile.sub,
+                name: profile.name || profile.email,
+                email: profile.email,
+                image: profile.picture ?? null,
+              };
+            },
+          }),
+        ]
+      : []),
+    ...(googleAuthConfigured
+      ? [
+          GoogleProvider({
+            clientId: env.GOOGLE_CLIENT_ID!,
+            clientSecret: env.GOOGLE_CLIENT_SECRET!,
+          }),
+        ]
+      : []),
+  ],
   pages: {
     signIn: '/auth/signin',
   },

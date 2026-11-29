@@ -1,8 +1,8 @@
 'use client'
 
-import { Suspense } from "react"
+import React, { Suspense, useEffect, useState } from "react"
 import { useSearchParams } from 'next/navigation'
-import { signIn } from "next-auth/react"
+import { getProviders, signIn, type ClientSafeProvider } from "next-auth/react"
 import PrimerBackground from "@/app/components/PrimerBackground"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -37,11 +37,37 @@ function SignInCard({ children }: { children: React.ReactNode }) {
   )
 }
 
+function ProviderButtonLabel({ provider }: { provider: ClientSafeProvider }) {
+  if (provider.id === "google") {
+    return (
+      <>
+        <GoogleIcon className="size-5" />
+        Sign in with Google
+      </>
+    )
+  }
+  // Cognito shows its own page with whatever sign-in methods it is set up for.
+  if (provider.id === "cognito") {
+    return <>Sign in</>
+  }
+  return <>Sign in with {provider.name}</>
+}
+
 function SignInContent() {
   const searchParams = useSearchParams()
   const returnUrl = searchParams.get('returnUrl')
   const callbackUrl = returnUrl ? decodeURIComponent(returnUrl) : "/"
   const devAuthBypassEnabled = isDevAuthBypassEnabled()
+
+  // undefined = still loading, null = could not be loaded
+  const [providers, setProviders] = useState<ClientSafeProvider[] | null | undefined>(undefined)
+
+  useEffect(() => {
+    if (devAuthBypassEnabled) return
+    getProviders()
+      .then((result) => setProviders(result ? Object.values(result) : null))
+      .catch(() => setProviders(null))
+  }, [devAuthBypassEnabled])
 
   return (
     <SignInCard>
@@ -55,7 +81,7 @@ function SignInContent() {
             : 'You must sign in to continue.'}
         </p>
       </div>
-      <div className="flex w-full items-center justify-center">
+      <div className="flex w-full flex-col items-center justify-center gap-3">
         {devAuthBypassEnabled ? (
           <Button
             onClick={() => window.location.assign(callbackUrl)}
@@ -63,14 +89,25 @@ function SignInContent() {
           >
             Enter Primer
           </Button>
-        ) : (
-          <Button
-            onClick={() => signIn("google", { callbackUrl })}
-            size="lg"
-          >
-            <GoogleIcon className="size-5" />
-            Sign in with Google
+        ) : providers === undefined ? (
+          <Button size="lg" disabled>
+            Sign in
           </Button>
+        ) : providers === null || providers.length === 0 ? (
+          <p className="text-center text-muted-foreground">
+            Sign-in isn&apos;t available right now. Refresh the page, or contact
+            the site administrator if this keeps happening.
+          </p>
+        ) : (
+          providers.map((provider) => (
+            <Button
+              key={provider.id}
+              onClick={() => signIn(provider.id, { callbackUrl })}
+              size="lg"
+            >
+              <ProviderButtonLabel provider={provider} />
+            </Button>
+          ))
         )}
       </div>
     </SignInCard>

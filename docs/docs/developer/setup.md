@@ -120,6 +120,11 @@ Now open `.env` in your editor and fill in the required values:
 GOOGLE_CLIENT_ID="your-google-client-id.apps.googleusercontent.com"
 GOOGLE_CLIENT_SECRET="your-google-client-secret"
 
+# Optional alternative — Amazon Cognito instead of Google (see .env.example)
+# COGNITO_CLIENT_ID=...
+# COGNITO_CLIENT_SECRET=...
+# COGNITO_ISSUER="https://cognito-idp.<region>.amazonaws.com/<user-pool-id>"
+
 # Required — NextAuth
 NEXTAUTH_URL="http://localhost:3000"
 NEXTAUTH_SECRET="paste-the-generated-secret-here"
