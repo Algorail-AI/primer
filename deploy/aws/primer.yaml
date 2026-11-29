@@ -8,8 +8,10 @@ Description: >-
 Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
-      - Label: { default: Required credentials }
-        Parameters: [OpenAIApiKey, GoogleClientId, GoogleClientSecret]
+      - Label: { default: Required settings }
+        Parameters: [OpenAIApiKey, AdminEmail, AuthProvider]
+      - Label: { default: Google sign-in (only if sign-in provider is "google") }
+        Parameters: [GoogleClientId, GoogleClientSecret]
       - Label: { default: Optional settings }
         Parameters: [AnthropicApiKey, UserRoleMappings]
       - Label: { default: Optional custom domain (leave blank to use the CloudFront address) }
@@ -18,6 +20,8 @@ Metadata:
         Parameters: [SourceRepository, SourceVersion, RebuildCounter, TaskSize]
     ParameterLabels:
       OpenAIApiKey: { default: OpenAI API key }
+      AdminEmail: { default: Your email address }
+      AuthProvider: { default: Sign-in provider }
       GoogleClientId: { default: Google OAuth client ID }
       GoogleClientSecret: { default: Google OAuth client secret }
       AnthropicApiKey: { default: Anthropic API key }
@@ -37,19 +41,34 @@ Parameters:
     AllowedPattern: '^[^"\\]+$'
     ConstraintDescription: Required. Must not contain double quotes or backslashes.
     Description: Required. From https://platform.openai.com/api-keys
+  AdminEmail:
+    Type: String
+    AllowedPattern: '^[^\s@"\\]+@[^\s@"\\]+\.[^\s@"\\]+$'
+    ConstraintDescription: Must be an email address.
+    Description: >-
+      Required. You become Primer's first administrator. With Cognito sign-in,
+      an invitation with a temporary password is emailed to this address.
+  AuthProvider:
+    Type: String
+    Default: cognito
+    AllowedValues: [cognito, google]
+    Description: >-
+      cognito = Amazon Cognito user pool created by this stack (invite-only,
+      no Google setup needed). google = Google accounts (fill in the Google
+      settings below and add redirect URIs in Google Cloud Console).
   GoogleClientId:
     Type: String
-    MinLength: 1
-    AllowedPattern: '^[^"\\]+$'
-    ConstraintDescription: Required. Must not contain double quotes or backslashes.
-    Description: Required. OAuth client ID from https://console.cloud.google.com/apis/credentials
+    Default: ''
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: Must not contain double quotes or backslashes.
+    Description: Only for Google sign-in. OAuth client ID from https://console.cloud.google.com/apis/credentials
   GoogleClientSecret:
     Type: String
     NoEcho: true
-    MinLength: 1
-    AllowedPattern: '^[^"\\]+$'
-    ConstraintDescription: Required. Must not contain double quotes or backslashes.
-    Description: Required. OAuth client secret for the client ID above.
+    Default: ''
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: Must not contain double quotes or backslashes.
+    Description: Only for Google sign-in. OAuth client secret for the client ID above.
   AnthropicApiKey:
     Type: String
     NoEcho: true
@@ -62,7 +81,8 @@ Parameters:
     Default: ''
     Description: >-
       Optional. JSON mapping of email addresses to roles, for example
-      {"you@example.com":["ADMIN"]}
+      {"you@example.com":["ADMIN"],"them@example.com":["PLAYER"]}. If blank,
+      the email address above is made an administrator.
   DomainName:
     Type: String
     Default: ''
@@ -104,6 +124,13 @@ Parameters:
     Description: 'small = 0.5 vCPU / 1 GB, medium = 1 vCPU / 2 GB, large = 2 vCPU / 4 GB'
 
 Rules:
+  GoogleSignInNeedsCredentials:
+    RuleCondition: !Equals [!Ref AuthProvider, google]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref GoogleClientId, '']]
+        AssertDescription: Google sign-in needs a Google OAuth client ID.
+      - Assert: !Not [!Equals [!Ref GoogleClientSecret, '']]
+        AssertDescription: Google sign-in needs a Google OAuth client secret.
   CustomDomainNeedsCertificate:
     RuleCondition: !Not [!Equals [!Ref DomainName, '']]
     Assertions:
@@ -120,6 +147,8 @@ Conditions:
   HasCustomDomain: !Not [!Equals [!Ref DomainName, '']]
   HasAnthropicKey: !Not [!Equals [!Ref AnthropicApiKey, '']]
   HasRoleMappings: !Not [!Equals [!Ref UserRoleMappings, '']]
+  UseCognito: !Equals [!Ref AuthProvider, cognito]
+  UseGoogle: !Equals [!Ref AuthProvider, google]
 
 Resources:
   # ---------------------------------------------------------------------------
@@ -165,7 +194,7 @@ Resources:
       Description: !Sub Deployment helper for the ${AWS::StackName} Primer stack
       Runtime: python3.13
       Handler: index.handler
-      Timeout: 60
+      Timeout: 120
       Role: !GetAtt HelperRole.Arn
       LoggingConfig:
         LogGroup: !Ref HelperLogGroup
@@ -173,9 +202,11 @@ Resources:
         ZipFile: |
           import hashlib
           import json
+          import time
           import urllib.request
 
           import boto3
+          from botocore.exceptions import ClientError
 
           # Availability Zones where CloudFront VPC origins are not supported.
           UNSUPPORTED_AZ_IDS = {"use1-az3", "usw1-az2", "apne1-az3", "cac1-az3"}
@@ -265,13 +296,37 @@ Resources:
                       {"name": k, "value": v, "type": "PLAINTEXT"} for k, v in env.items()])
 
 
+          def copy_client_secret(event, props):
+              # CloudFormation can't read a Cognito app client's secret, so copy
+              # it straight into Secrets Manager without passing it back.
+              for attempt in range(8):
+                  try:
+                      secret = boto3.client("cognito-idp").describe_user_pool_client(
+                          UserPoolId=props["UserPoolId"], ClientId=props["ClientId"],
+                      )["UserPoolClient"]["ClientSecret"]
+                      boto3.client("secretsmanager").put_secret_value(
+                          SecretId=props["SecretArn"], SecretString=secret)
+                      break
+                  except ClientError as exc:
+                      # Newly granted IAM permissions can take a few seconds to apply.
+                      code = exc.response["Error"]["Code"]
+                      if code not in ("AccessDenied", "AccessDeniedException") or attempt == 7:
+                          raise
+                      time.sleep(10)
+              respond(event, "SUCCESS", physical_id=props["ClientId"],
+                      data={"SecretArn": props["SecretArn"]})
+
+
           def handler(event, context):
               print(json.dumps({k: v for k, v in event.items() if k != "ResponseURL"}))
               try:
+                  action = event["ResourceProperties"]["Action"]
                   if event["RequestType"] == "Delete":
                       respond(event, "SUCCESS")
-                  elif event["ResourceProperties"]["Action"] == "Lookup":
+                  elif action == "Lookup":
                       lookup(event)
+                  elif action == "CopyClientSecret":
+                      copy_client_secret(event, event["ResourceProperties"])
                   else:
                       build(event, event["ResourceProperties"])
               except Exception as exc:
@@ -688,6 +743,122 @@ Resources:
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
 
   # ---------------------------------------------------------------------------
+  # Cognito sign-in (when AuthProvider is "cognito"): an invite-only user pool,
+  # its hosted sign-in page, and the first administrator's account.
+  # ---------------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Condition: UseCognito
+    Properties:
+      UserPoolName: !Ref AWS::StackName
+      UserPoolTier: ESSENTIALS
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{ Name: verified_email, Priority: 1 }]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        InviteMessageTemplate:
+          EmailSubject: Your Primer invitation
+          EmailMessage: !Sub
+            - >-
+              You've been invited to Primer at ${AppUrl}<br><br>
+              Sign in with your email address, {username}, and this temporary
+              password: {####}<br><br>
+              You'll be asked to choose a new password the first time you sign in.
+            - AppUrl: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Condition: UseCognito
+    Properties:
+      UserPoolId: !Ref UserPool
+      # Prefix domains must be unique in the region, so use part of the stack ID.
+      Domain: !Join
+        - '-'
+        - - primer
+          - !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+      ManagedLoginVersion: 2
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Condition: UseCognito
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: primer
+      GenerateSecret: true
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      SupportedIdentityProviders: [COGNITO]
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      CallbackURLs:
+        - !If
+          - HasCustomDomain
+          - !Sub 'https://${DomainName}/api/auth/callback/cognito'
+          - !Sub 'https://${Distribution.DomainName}/api/auth/callback/cognito'
+      LogoutURLs:
+        - !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+
+  # Gives the sign-in page Cognito's default look.
+  UserPoolBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    Condition: UseCognito
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientId: !Ref UserPoolClient
+      UseCognitoProvidedValues: true
+
+  AdminUser:
+    Type: AWS::Cognito::UserPoolUser
+    Condition: UseCognito
+    Properties:
+      UserPoolId: !Ref UserPool
+      Username: !Ref AdminEmail
+      DesiredDeliveryMediums: [EMAIL]
+      UserAttributes:
+        - { Name: email, Value: !Ref AdminEmail }
+        - { Name: email_verified, Value: 'true' }
+
+  # Placeholder value, replaced with the app client's real secret below.
+  CognitoClientSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: UseCognito
+    Properties:
+      Description: !Sub Cognito app client secret for the ${AWS::StackName} Primer stack
+      GenerateSecretString: { PasswordLength: 32, ExcludePunctuation: true }
+
+  CognitoSecretPermissions:
+    Type: AWS::IAM::RolePolicy
+    Condition: UseCognito
+    Properties:
+      RoleName: !Ref HelperRole
+      PolicyName: copy-cognito-client-secret
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: cognito-idp:DescribeUserPoolClient
+            Resource: !GetAtt UserPool.Arn
+          - Effect: Allow
+            Action: secretsmanager:PutSecretValue
+            Resource: !Ref CognitoClientSecret
+
+  CognitoSecretCopy:
+    Type: Custom::CognitoClientSecret
+    Condition: UseCognito
+    DependsOn: CognitoSecretPermissions
+    Properties:
+      ServiceToken: !GetAtt HelperFunction.Arn
+      ServiceTimeout: 300
+      Action: CopyClientSecret
+      UserPoolId: !Ref UserPool
+      ClientId: !Ref UserPoolClient
+      SecretArn: !Ref CognitoClientSecret
+
+  # ---------------------------------------------------------------------------
   # The app: one Fargate task. It must stay at one copy, because live session
   # state is held in the server's memory.
   # ---------------------------------------------------------------------------
@@ -717,7 +888,10 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: [!Ref AppSecret, !Ref NextAuthSecret]
+                Resource:
+                  - !Ref AppSecret
+                  - !Ref NextAuthSecret
+                  - !If [UseCognito, !Ref CognitoClientSecret, !Ref AWS::NoValue]
 
   TaskRole:
     Type: AWS::IAM::Role
@@ -784,15 +958,35 @@ Resources:
               Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
             - Name: ALLOWED_ORIGINS
               Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+            - Name: USER_ROLE_MAPPINGS
+              Value: !If
+                - HasRoleMappings
+                - !Ref UserRoleMappings
+                - !Sub '{"${AdminEmail}":["ADMIN"]}'
             - !If
-              - HasRoleMappings
-              - { Name: USER_ROLE_MAPPINGS, Value: !Ref UserRoleMappings }
+              - UseCognito
+              - { Name: COGNITO_CLIENT_ID, Value: !Ref UserPoolClient }
+              - !Ref AWS::NoValue
+            - !If
+              - UseCognito
+              - Name: COGNITO_ISSUER
+                Value: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
               - !Ref AWS::NoValue
           Secrets:
             - { Name: OPENAI_API_KEY, ValueFrom: !Sub '${AppSecret}:OPENAI_API_KEY::' }
-            - { Name: GOOGLE_CLIENT_ID, ValueFrom: !Sub '${AppSecret}:GOOGLE_CLIENT_ID::' }
-            - { Name: GOOGLE_CLIENT_SECRET, ValueFrom: !Sub '${AppSecret}:GOOGLE_CLIENT_SECRET::' }
             - { Name: NEXTAUTH_SECRET, ValueFrom: !Ref NextAuthSecret }
+            - !If
+              - UseGoogle
+              - { Name: GOOGLE_CLIENT_ID, ValueFrom: !Sub '${AppSecret}:GOOGLE_CLIENT_ID::' }
+              - !Ref AWS::NoValue
+            - !If
+              - UseGoogle
+              - { Name: GOOGLE_CLIENT_SECRET, ValueFrom: !Sub '${AppSecret}:GOOGLE_CLIENT_SECRET::' }
+              - !Ref AWS::NoValue
+            - !If
+              - UseCognito
+              - { Name: COGNITO_CLIENT_SECRET, ValueFrom: !GetAtt CognitoSecretCopy.SecretArn }
+              - !Ref AWS::NoValue
             - !If
               - HasAnthropicKey
               - { Name: ANTHROPIC_API_KEY, ValueFrom: !Sub '${AppSecret}:ANTHROPIC_API_KEY::' }
@@ -835,10 +1029,25 @@ Outputs:
   AppUrl:
     Description: Open this to use Primer.
     Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+  FirstSignIn:
+    Condition: UseCognito
+    Description: How the first administrator signs in.
+    Value: !Sub >-
+      Check ${AdminEmail} for an email from no-reply@verificationemail.com with
+      a temporary password (look in spam too), then open AppUrl and sign in.
+  ManageUsersUrl:
+    Condition: UseCognito
+    Description: Invite, disable, or remove users here.
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cognito/v2/idp/user-pools/${UserPool}/user-management/users?region=${AWS::Region}'
+  UserPoolId:
+    Condition: UseCognito
+    Value: !Ref UserPool
   GoogleAuthorizedJavaScriptOrigin:
+    Condition: UseGoogle
     Description: Add this under "Authorized JavaScript origins" in your Google OAuth client.
     Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
   GoogleAuthorizedRedirectUri:
+    Condition: UseGoogle
     Description: Add this under "Authorized redirect URIs" in your Google OAuth client.
     Value: !If
       - HasCustomDomain

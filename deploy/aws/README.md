@@ -14,6 +14,7 @@ servers or Kubernetes clusters to maintain:
 | HTTPS entry point | CloudFront | Gives you an `https://….cloudfront.net` address, or uses your own domain. |
 | Load balancer | Application Load Balancer | Private. Only CloudFront can reach it, through a [VPC origin](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html). |
 | Storage | EFS | Mounted at `/data` (`STORAGE_ROOT_PATH`). Survives restarts and redeploys, backed up daily. |
+| Sign-in | Cognito (default) or Google | Cognito: an invite-only user pool created by the stack, so no Google setup at all. |
 | Secrets | Secrets Manager | API keys and the session signing key. |
 | Image build | CodeBuild + ECR | Builds [`Dockerfile`](Dockerfile) from the public source inside your account. Nothing is pulled from a third-party image registry. |
 | Logs | CloudWatch Logs | App output and build logs, kept 30 days. |
@@ -24,13 +25,13 @@ dollars at light use.
 
 ## Before you start
 
-You need the same credentials as the other deploy options. See
-[Prerequisites](../../README.md#prerequisites) in the main README.
-
-- An **OpenAI API key**.
-- A **Google OAuth client ID and secret**. Leave the redirect URIs empty for
-  now; the stack tells you exactly what to add.
+- An **OpenAI API key** (see [Prerequisites](../../README.md#prerequisites)
+  in the main README).
+- **Your email address.** You become the first administrator.
 - Optionally, an **Anthropic API key**.
+- Only if you choose Google sign-in instead of the default Cognito: a
+  **Google OAuth client ID and secret**. Leave the redirect URIs empty for
+  now; the stack tells you exactly what to add.
 - An AWS account where you can create IAM roles, and a
   [region that supports CloudFront VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html#vpc-origins-supported-regions)
   (most commercial regions do).
@@ -42,9 +43,9 @@ You need the same credentials as the other deploy options. See
 1. Download [`primer.yaml`](primer.yaml).
 2. Open **CloudFormation** → **Create stack** → **With new resources**.
 3. Choose **Upload a template file**, select `primer.yaml`, and click **Next**.
-4. Enter a stack name (for example `primer`) and fill in the required
-   credentials. Leave everything else at its default unless you are using a
-   custom domain (see below).
+4. Enter a stack name (for example `primer`), your OpenAI API key and your
+   email address. Leave everything else at its default unless you want Google
+   sign-in or a custom domain (see below).
 5. Click **Next** twice, tick **I acknowledge that AWS CloudFormation might
    create IAM resources**, and click **Submit**.
 
@@ -60,14 +61,39 @@ aws cloudformation deploy \
   --capabilities CAPABILITY_IAM \
   --parameter-overrides \
     OpenAIApiKey=sk-proj-... \
-    GoogleClientId=....apps.googleusercontent.com \
-    GoogleClientSecret=GOCSPX-...
+    AdminEmail=you@example.com
 ```
 
-## After deploying: finish Google sign-in
+## After deploying: sign in
 
 Unlike Heroku and Render, you do **not** need to set `NEXTAUTH_URL` or restart
 anything. The stack sets the app's URL for you.
+
+### With Cognito sign-in (default)
+
+1. Look for an email titled **Your Primer invitation** from
+   `no-reply@verificationemail.com` (check spam). It has a temporary password.
+2. Open the `AppUrl` value from the stack's **Outputs** tab, click **Sign in**,
+   and enter your email address and the temporary password. You'll be asked to
+   choose a new one.
+
+You are an administrator. Everyone else needs an invitation:
+
+- **Invite someone:** open the `ManageUsersUrl` output, click **Create user**,
+  choose **Send an email invitation**, and enter their email address.
+- **Give them a role:** new users start with no roles. Assign roles on Primer's
+  **Admin → Users** page, or list them in the **User role mappings** parameter.
+- **Remove someone:** disable or delete them on the same Cognito page.
+
+Cognito's built-in email sender is limited to about 50 emails a day, which is
+plenty for invitations at classroom scale. For more, connect Cognito to Amazon
+SES (see the [Cognito email settings guide](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-email.html)).
+
+Cognito can also sign people in through Google, Microsoft, or your
+organization's single sign-on. Add an identity provider to the user pool in
+the Cognito console. Primer needs no changes for this.
+
+### With Google sign-in
 
 1. Open the stack's **Outputs** tab.
 2. In [Google Cloud Console → Credentials](https://console.cloud.google.com/apis/credentials),
@@ -77,10 +103,11 @@ anything. The stack sets the app's URL for you.
    - Add the `GoogleAuthorizedRedirectUri` value under **Authorized redirect
      URIs**.
    - Click **Save**.
-3. Open the `AppUrl` value and sign in.
+3. Open the `AppUrl` value and sign in with the Google account for the email
+   address you entered.
 
-To give yourself admin rights, set the **User role mappings** parameter, for
-example `{"you@example.com":["ADMIN"]}`, by updating the stack (see below).
+With Google, anyone with a Google account can sign in, but they have no roles
+until you assign them.
 
 ## Using your own domain (optional)
 
@@ -91,7 +118,8 @@ example `{"you@example.com":["ADMIN"]}`, by updating the stack (see below).
    you create or update the stack.
 3. In your DNS, create a CNAME record from your host name to the
    `CloudFrontDomainName` output.
-4. Use the custom-domain values from the **Outputs** tab in Google Cloud Console.
+4. With Google sign-in, use the custom-domain values from the **Outputs** tab
+   in Google Cloud Console. Cognito is updated automatically.
 
 Changing the domain rebuilds the image, because the app's URL is compiled into
 the browser code.
@@ -109,6 +137,11 @@ key changes, also restart the task so it reads the new secret:
 ```bash
 aws ecs update-service --cluster <ClusterName> --service <ServiceName> --force-new-deployment
 ```
+
+**Switching sign-in provider.** Update the stack and change **Sign-in
+provider**. Switching away from Cognito deletes the user pool and the accounts
+in it. Roles assigned in Primer are kept, because they are stored by email
+address.
 
 **Logs.** App output is in the CloudWatch Logs group named in the
 `AppLogGroupName` output. Image build logs are in the CodeBuild project named
