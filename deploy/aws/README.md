@@ -29,9 +29,9 @@ dollars at light use.
   in the main README).
 - **Your email address**, in lowercase. You become the first administrator.
 - Optionally, an **Anthropic API key**.
-- Only if you choose Google sign-in instead of the default Cognito: a
-  **Google OAuth client ID and secret**. Leave the redirect URIs empty for
-  now; the stack tells you exactly what to add.
+- Only if you want Google sign-in, either instead of Cognito or added to
+  Cognito's sign-in page: a **Google OAuth client ID and secret**. You can
+  create these after deploying; the stack tells you exactly what to enter.
 - An AWS account where you can create IAM roles, and a region that has
   [CloudFront VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html#vpc-origins-supported-regions),
   CodeBuild and Cognito. Most commercial regions have all three.
@@ -86,7 +86,9 @@ You are an administrator. Everyone else needs an invitation:
   Cognito marks as unverified.
 - **Give them a role:** new users start with no roles. Assign roles on Primer's
   **Admin → Users** page, or list them in the **User role mappings** parameter
-  (which replaces the default mapping, so include yourself).
+  (which replaces the default mapping, so include yourself). Adding someone on
+  **Admin → Users** only gives them roles. It does not invite them, unless
+  you've added Google (below) and they sign in with Google.
 - **Remove someone:** disable or delete them on the same Cognito page. That
   stops new sign-ins. A Primer session they already have lasts up to 30 days,
   so also remove their roles on **Admin → Users**, which takes effect at once.
@@ -99,13 +101,38 @@ Cognito's built-in email sender is limited to about 50 emails a day, which is
 plenty for invitations at classroom scale. For more, connect Cognito to Amazon
 SES (see the [Cognito email settings guide](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-email.html)).
 
-Cognito can also sign people in through Google, Microsoft, or your
-organization's single sign-on. Add an identity provider to the user pool in
-the Cognito console, map its email attribute, and turn it on for the `primer`
-app client (**App clients → primer → Login pages**). Primer needs no changes
-for this.
+#### Adding "Continue with Google" to Cognito sign-in
 
-### With Google sign-in
+With this, anyone with a Google account can sign in without an invitation.
+Like Primer's own Google sign-in, they have no roles until you assign them,
+so for Google users, **Admin → Users** is all you need. People without Google
+can still be invited by email as above.
+
+1. In the [Google Auth Platform](https://console.cloud.google.com/auth/overview),
+   create or pick a project. If asked, choose **External** as the audience.
+   Under **Branding → Authorized domains**, add `amazoncognito.com`.
+2. Under **Clients**, create a **Web application** client. From the stack's
+   **Outputs** tab, add `GoogleAuthorizedJavaScriptOrigin` under
+   **Authorized JavaScript origins** and `GoogleAuthorizedRedirectUri` under
+   **Authorized redirect URIs**. Copy the client secret right away; Google
+   shows it only once.
+3. In CloudFormation, select the stack, click **Update** → **Use existing
+   template**, enter the Google client ID and secret, and finish the update.
+   The sign-in page then offers **Continue with Google**. Google can take a
+   few minutes to accept the new redirect URI.
+
+Cognito doesn't merge a Google account with an invited account that has the
+same address; they stay separate sign-ins. Primer matches roles by email
+address, so both get the same roles.
+
+Cognito can also sign people in through Microsoft or your organization's
+single sign-on. Add the identity provider to the user pool in the Cognito
+console, map its `email` attribute (and `email_verified`, if the provider
+sends it), and turn it on for the `primer` app client (**App clients → primer
+→ Login pages**). A stack update that changes the app client can turn it off
+again, so check it after updates.
+
+### With Google sign-in (instead of Cognito)
 
 1. Open the stack's **Outputs** tab.
 2. In [Google Cloud Console → Credentials](https://console.cloud.google.com/apis/credentials),

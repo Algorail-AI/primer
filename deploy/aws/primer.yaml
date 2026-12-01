@@ -10,7 +10,7 @@ Metadata:
     ParameterGroups:
       - Label: { default: Required settings }
         Parameters: [OpenAIApiKey, AdminEmail, AuthProvider]
-      - Label: { default: Google sign-in (only if sign-in provider is "google") }
+      - Label: { default: 'Google sign-in (required if sign-in provider is "google", optional with Cognito)' }
         Parameters: [GoogleClientId, GoogleClientSecret]
       - Label: { default: Optional settings }
         Parameters: [AnthropicApiKey, UserRoleMappings]
@@ -55,21 +55,26 @@ Parameters:
     AllowedValues: [cognito, google]
     Description: >-
       cognito = Amazon Cognito user pool created by this stack (invite-only,
-      no Google setup needed). google = Google accounts (fill in the Google
-      settings below and add redirect URIs in Google Cloud Console).
+      no Google setup needed; fill in the Google settings below to also offer
+      "Continue with Google"). google = Google accounts only (fill in the
+      Google settings below). Either way, the stack outputs show the redirect
+      URI to add in Google Cloud Console.
   GoogleClientId:
     Type: String
     Default: ''
     AllowedPattern: '^[^"\\]*$'
     ConstraintDescription: Must not contain double quotes or backslashes.
-    Description: Only for Google sign-in. OAuth client ID from https://console.cloud.google.com/apis/credentials
+    Description: >-
+      For Google sign-in. Required with the "google" provider; optional with
+      Cognito, where it adds Google to the Cognito sign-in page. OAuth client
+      ID from https://console.cloud.google.com/apis/credentials
   GoogleClientSecret:
     Type: String
     NoEcho: true
     Default: ''
     AllowedPattern: '^[^"\\]*$'
     ConstraintDescription: Must not contain double quotes or backslashes.
-    Description: Only for Google sign-in. OAuth client secret for the client ID above.
+    Description: For Google sign-in. OAuth client secret for the client ID above.
   AnthropicApiKey:
     Type: String
     NoEcho: true
@@ -135,6 +140,13 @@ Rules:
         AssertDescription: Google sign-in needs a Google OAuth client ID.
       - Assert: !Not [!Equals [!Ref GoogleClientSecret, '']]
         AssertDescription: Google sign-in needs a Google OAuth client secret.
+  GoogleWithCognitoNeedsBoth:
+    RuleCondition: !Equals [!Ref AuthProvider, cognito]
+    Assertions:
+      - Assert: !Or
+          - !And [!Equals [!Ref GoogleClientId, ''], !Equals [!Ref GoogleClientSecret, '']]
+          - !And [!Not [!Equals [!Ref GoogleClientId, '']], !Not [!Equals [!Ref GoogleClientSecret, '']]]
+        AssertDescription: To add Google to Cognito sign-in, fill in both the Google client ID and secret (or leave both blank).
   CustomDomainNeedsCertificate:
     RuleCondition: !Not [!Equals [!Ref DomainName, '']]
     Assertions:
@@ -153,6 +165,9 @@ Conditions:
   HasRoleMappings: !Not [!Equals [!Ref UserRoleMappings, '']]
   UseCognito: !Equals [!Ref AuthProvider, cognito]
   UseGoogle: !Equals [!Ref AuthProvider, google]
+  CognitoWithGoogle: !And
+    - !Condition UseCognito
+    - !Not [!Equals [!Ref GoogleClientId, '']]
 
 Resources:
   # ---------------------------------------------------------------------------
@@ -815,7 +830,10 @@ Resources:
       AllowedOAuthFlowsUserPoolClient: true
       AllowedOAuthFlows: [code]
       AllowedOAuthScopes: [openid, email, profile]
-      SupportedIdentityProviders: [COGNITO]
+      SupportedIdentityProviders: !If
+        - CognitoWithGoogle
+        - [COGNITO, !Ref GoogleIdentityProvider]
+        - [COGNITO]
       ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
       PreventUserExistenceErrors: ENABLED
       EnableTokenRevocation: true
@@ -826,6 +844,26 @@ Resources:
           - !Sub 'https://${Distribution.DomainName}/api/auth/callback/cognito'
       LogoutURLs:
         - !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+
+  # Optional "Continue with Google" on the Cognito sign-in page. Anyone with a
+  # Google account can then sign in; they have no Primer roles until assigned.
+  GoogleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: CognitoWithGoogle
+    Properties:
+      UserPoolId: !Ref UserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: !Ref GoogleClientSecret
+        authorize_scopes: openid email profile
+      # Without email_verified, Cognito marks every Google user unverified,
+      # and Primer refuses unverified addresses.
+      AttributeMapping:
+        email: email
+        email_verified: email_verified
+        name: name
 
   # Gives the sign-in page Cognito's default look.
   UserPoolBranding:
@@ -1075,17 +1113,23 @@ Outputs:
   UserPoolId:
     Condition: UseCognito
     Value: !Ref UserPool
+  # With Cognito, Google returns people to Cognito's sign-in domain, not to
+  # Primer. Shown even before Google is set up, so the client can be made first.
   GoogleAuthorizedJavaScriptOrigin:
-    Condition: UseGoogle
-    Description: Add this under "Authorized JavaScript origins" in your Google OAuth client.
-    Value: !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
-  GoogleAuthorizedRedirectUri:
-    Condition: UseGoogle
-    Description: Add this under "Authorized redirect URIs" in your Google OAuth client.
+    Description: For Google sign-in, add this under "Authorized JavaScript origins" in your Google OAuth client.
     Value: !If
-      - HasCustomDomain
-      - !Sub 'https://${DomainName}/api/auth/callback/google'
-      - !Sub 'https://${Distribution.DomainName}/api/auth/callback/google'
+      - UseCognito
+      - !Sub 'https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com'
+      - !If [HasCustomDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+  GoogleAuthorizedRedirectUri:
+    Description: For Google sign-in, add this under "Authorized redirect URIs" in your Google OAuth client.
+    Value: !If
+      - UseCognito
+      - !Sub 'https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse'
+      - !If
+        - HasCustomDomain
+        - !Sub 'https://${DomainName}/api/auth/callback/google'
+        - !Sub 'https://${Distribution.DomainName}/api/auth/callback/google'
   CloudFrontDomainName:
     Description: With a custom domain, point a DNS CNAME record at this name.
     Value: !GetAtt Distribution.DomainName
