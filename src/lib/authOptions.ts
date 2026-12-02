@@ -39,6 +39,12 @@ export const authOptions: NextAuthOptions = {
             clientId: env.COGNITO_CLIENT_ID!,
             clientSecret: env.COGNITO_CLIENT_SECRET!,
             issuer: env.COGNITO_ISSUER!,
+            // Send our own nonce. On a user's first sign-in through a federated
+            // provider (e.g. Google), Cognito puts a nonce in the ID token even
+            // when the request had none, which fails NextAuth's default check
+            // ("nonce mismatch, expected undefined"). With a nonce sent, Cognito
+            // returns ours and the check passes.
+            checks: ['state', 'nonce'],
             // Cognito users often have no display name (e.g. users invited by
             // an administrator), so fall back to their email address.
             profile(profile: CognitoProfile) {

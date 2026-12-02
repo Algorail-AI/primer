@@ -59,6 +59,13 @@ describe('authOptions providers', () => {
     expect(provider.wellKnown).toBe(`${cognito.COGNITO_ISSUER}/.well-known/openid-configuration`);
   });
 
+  it('sends a nonce to Cognito, which federated sign-ins need', () => {
+    const provider = loadAuthOptions(cognito).providers[0] as unknown as {
+      options: { checks: string[] };
+    };
+    expect(provider.options.checks).toEqual(['state', 'nonce']);
+  });
+
   it('falls back to the email address when a Cognito user has no name', () => {
     const provider = loadAuthOptions(cognito).providers[0] as unknown as {
       options: { profile: (p: Record<string, unknown>) => Record<string, unknown> };
